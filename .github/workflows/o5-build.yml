@@ -1,0 +1,35 @@
+name: O5 AAPS Build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Decode signing secrets
+        env:
+          KS: ${{ secrets.KEYSTORE_SET }}
+        run: |
+          printf '%s' "$KS" | base64 -d > "$RUNNER_TEMP/secret.txt"
+          IFS='|' read -r KSB64 KSPASS KALIAS KPASS < "$RUNNER_TEMP/secret.txt"
+          echo "KEYSTORE_BASE64=$KSB64" >> $GITHUB_ENV
+          echo "KEYSTORE_PASSWORD=$KSPASS" >> $GITHUB_ENV
+          echo "KEY_ALIAS=$KALIAS" >> $GITHUB_ENV
+          echo "KEY_PASSWORD=$KPASS" >> $GITHUB_ENV
+      - name: Decode keystore
+        run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+      - uses: actions/setup-java@v5
+        with:
+          java-version: 17
+          distribution: temurin
+          cache: gradle
+      - name: Build signed app
+        run: |
+          ./gradlew :app:assembleFullRelease -Dorg.gradle.jvmargs="-Xmx6g -XX:+UseParallelGC -Xss4m" -Dorg.gradle.workers.max=2 -Pandroid.injected.signing.store.file="$RUNNER_TEMP/keystore.jks" -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" -Pandroid.injected.signing.key.alias="$KEY_ALIAS" -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aaps-omnipod5
+          path: app/build/outputs/apk/full/release/*.apk
+          retention-days: 7
