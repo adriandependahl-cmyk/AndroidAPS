@@ -1,0 +1,33 @@
+name: O5 AAPS Debug Build
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: O5 source branch to build
+        required: true
+        type: choice
+        options:
+          - o5-low-memory-build
+          - o5
+        default: o5-low-memory-build
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: 17
+          distribution: temurin
+          cache: gradle
+      - name: Build full debug APK
+        run: ./gradlew :app:assembleFullDebug -Dorg.gradle.jvmargs="-Xmx6g -XX:+UseParallelGC -Xss4m" -Dorg.gradle.workers.max=2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aaps-omnipod5-debug
+          path: app/build/outputs/apk/full/debug/*.apk
+          retention-days: 7
