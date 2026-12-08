@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Decode signing secrets
         env:
-          KS: ${{ secrets.KEYSTORE_SET }}
+          KS: ${{ secrets.MEIN_SEKRET_ADRIAN }}
         run: |
           printf '%s' "$KS" | base64 -d > "$RUNNER_TEMP/secret.txt"
           IFS='|' read -r KSB64 KSPASS KALIAS KPASS < "$RUNNER_TEMP/secret.txt"
