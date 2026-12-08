@@ -1,0 +1,94 @@
+name: O5 AAPS Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build AAPS with Omnipod 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Decode signing secrets
+        env:
+          S_KEYSTORE_SET: ${{ secrets.KEYSTORE_SET }}
+          S_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          DELIM="AAPS_EOF_$(openssl rand -hex 16)"
+          emit() { printf '%s<<%s\n%s\n%s\n' "$1" "$DELIM" "$2" "$DELIM" >> "$GITHUB_ENV"; }
+          emit_masked() { echo "::add-mask::$2"; emit "$1" "$2"; }
+          if [ -n "$S_KEYSTORE_SET" ]; then
+            DECODED=$(printf '%s' "$S_KEYSTORE_SET" | base64 -d)
+            emit_masked KEYSTORE_BASE64 "$(printf '%s' "$DECODED" | cut -d'|' -f1)"
+            emit_masked KEYSTORE_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f2)"
+            emit_masked KEY_ALIAS "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
+            emit_masked KEY_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
+          else
+            emit KEYSTORE_BASE64 "$S_KEYSTORE_BASE64"
+            emit KEYSTORE_PASSWORD "$S_KEYSTORE_PASSWORD"
+            emit KEY_ALIAS "$S_KEY_ALIAS"
+            emit KEY_PASSWORD "$S_KEY_PASSWORD"
+          fi
+
+      - name: Check signing secrets
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Required signing secrets are missing."
+            exit 1
+          fi
+
+      - name: Decode signing keystore
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+
+      - name: Read version and Java version
+        run: |
+          VERSION=$(awk -F '"' '/val appVersion/ {print $2; exit}' buildSrc/src/main/kotlin/Versions.kt)
+          JAVA_VERSION=$(jq -r '.default' .github/jdk-map.json)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "JAVA_VERSION=$JAVA_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: gradle
+
+      - name: Build signed full release APKs
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleFullRelease :wear:assembleFullRelease \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:+UseParallelGC -Xss4m" \
+            -Dkotlin.daemon.jvm.options="-Xmx2g" \
+            -Dkotlin.compiler.execution.strategy=in-process \
+            -Dorg.gradle.daemon=true \
+            -Dorg.gradle.workers.max=2 \
+            -Dorg.gradle.caching=true \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/keystore.jks" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+
+      - name: Rename APKs
+        run: |
+          mv app/build/outputs/apk/full/release/*.apk "aaps-4.0.1-dev-a.apk"
+          mv wear/build/outputs/apk/full/release/*.apk "aaps-wear-4.0.1-dev-a.apk"
+
+      - name: Upload APKs as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aaps-4.0.1-dev-a-omnipod5
+          path: |
+            aaps-4.0.1-dev-a.apk
+            aaps-wear-4.0.1-dev-a.apk
+          if-no-files-found: error
+          retention-days: 7
