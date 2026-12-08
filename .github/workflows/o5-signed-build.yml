@@ -1,0 +1,123 @@
+name: O5 AAPS Signed Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: O5 source branch to build
+        required: true
+        type: choice
+        options:
+          - o5-low-memory-build
+          - o5
+        default: o5-low-memory-build
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-java@v5
+        with:
+          java-version: 17
+          distribution: temurin
+          cache: gradle
+
+      - name: Validate signing key and password
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.AAPS_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.MEIN_SEKRET_ADRIAN }}
+          KEY_PASSWORD: ${{ secrets.AAPS_KEY_PASSWORD || secrets.MEIN_SEKRET_ADRIAN }}
+        run: |
+          set +x
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "Missing repository secret AAPS_KEYSTORE_BASE64."
+            exit 1
+          fi
+          if [ -z "$STORE_PASSWORD" ]; then
+            echo "Missing repository secret MEIN_SEKRET_ADRIAN."
+            exit 1
+          fi
+
+          KEYSTORE="$RUNNER_TEMP/aaps-release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "The keystore secret did not decode to a usable file."
+            exit 1
+          fi
+
+          LIST="$RUNNER_TEMP/keystore-list.txt"
+          if ! keytool -list -v -keystore "$KEYSTORE" -storepass "$STORE_PASSWORD" > "$LIST" 2>&1; then
+            echo "The keystore could not be opened with MEIN_SEKRET_ADRIAN."
+            exit 1
+          fi
+          ALIAS="$(sed -n 's/^Alias name: //p' "$LIST" | head -n 1)"
+          if [ -z "$ALIAS" ]; then
+            echo "No signing alias was found in the keystore."
+            exit 1
+          fi
+
+          printf 'probe' > "$RUNNER_TEMP/probe.txt"
+          jar --create --file "$RUNNER_TEMP/probe.jar" -C "$RUNNER_TEMP" probe.txt
+          if ! jarsigner -keystore "$KEYSTORE" -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" "$RUNNER_TEMP/probe.jar" "$ALIAS" > "$RUNNER_TEMP/jarsigner.txt" 2>&1; then
+            echo "The keystore opened, but its signing key could not be unlocked with the configured key password."
+            exit 1
+          fi
+
+          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "Keystore, password, and signing alias validated."
+
+      - name: Build full release APK
+        run: ./gradlew :app:assembleFullRelease -Dorg.gradle.jvmargs="-Xmx6g -XX:+UseParallelGC -Xss4m" -Dorg.gradle.workers.max=2
+
+      - name: Align and sign the APK
+        env:
+          STORE_PASSWORD: ${{ secrets.MEIN_SEKRET_ADRIAN }}
+          KEY_PASSWORD: ${{ secrets.AAPS_KEY_PASSWORD || secrets.MEIN_SEKRET_ADRIAN }}
+          KEY_ALIAS: ${{ steps.signing.outputs.alias }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          KEYSTORE="$RUNNER_TEMP/aaps-release.jks"
+          INPUT_APK="$(find app/build/outputs/apk/full/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          if [ -z "$INPUT_APK" ]; then
+            echo "Gradle did not produce a full release APK."
+            exit 1
+          fi
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS="$(find "$SDK/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          if [ ! -x "$ZIPALIGN" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "Android zipalign/apksigner tools were not found on the runner."
+            exit 1
+          fi
+
+          ALIGNED="$RUNNER_TEMP/aaps-aligned.apk"
+          OUTPUT="$RUNNER_TEMP/aaps-omnipod5.apk"
+          "$ZIPALIGN" -f -p 4 "$INPUT_APK" "$ALIGNED"
+          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$OUTPUT" "$ALIGNED"
+          "$APKSIGNER" verify --verbose --print-certs "$OUTPUT"
+
+          SIZE="$(stat -c '%s' "$OUTPUT")"
+          if [ "$SIZE" -lt 14680064 ]; then
+            echo "Signed APK is smaller than the requested 14 MiB minimum."
+            exit 1
+          fi
+          echo "Signed APK size: $SIZE bytes"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aaps-omnipod5-signed
+          path: ${{ runner.temp }}/aaps-omnipod5.apk
+          if-no-files-found: error
+          retention-days: 7
